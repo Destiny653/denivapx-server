@@ -1,0 +1,33 @@
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    app_name: str = "Denivapx Server"
+    api_prefix: str = "/v1"
+    denivapx_base_url: str | None = None
+    database_url: str = "sqlite:///./denivapx.db"
+    storage_root: Path = Path("./storage")
+    max_upload_bytes: int = 10 * 1024 * 1024
+    max_bulk_upload_files: int = 20
+    allowed_extensions: str = "jpg,jpeg,png,gif,webp"
+    denivapx_api_key: str = "dev_org_key_change_me"
+    r2_account_id: str | None = None
+    r2_access_key_id: str | None = None
+    r2_secret_access_key: str | None = None
+    r2_bucket_name: str | None = None
+    r2_endpoint_url: str | None = None
+    r2_public_base_url: str | None = None
+
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    @property
+    def allowed_extension_set(self) -> set[str]:
+        return {item.strip().lower().lstrip(".") for item in self.allowed_extensions.split(",") if item.strip()}
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
