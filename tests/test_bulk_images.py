@@ -1,13 +1,9 @@
 from fastapi.testclient import TestClient
 
 from app.config.settings import get_settings
-from app.main import app
 
 
-client = TestClient(app)
-
-
-def test_bulk_upload_accepts_multiple_images() -> None:
+def test_bulk_upload_accepts_multiple_images(client: TestClient) -> None:
     headers = {"Authorization": f"Bearer {get_settings().denivapx_api_key}"}
     response = client.post(
         "/v1/images/bulk",

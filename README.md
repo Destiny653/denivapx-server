@@ -9,12 +9,13 @@ cd denivapx-server
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
+# Replace DATABASE_URL with the pooled connection string from your Neon project.
 uvicorn app.main:app --reload
 ```
 
-Set `DENIVAPX_BASE_URL` in `.env` to change the API origin. The `.env` file is local configuration and must not be committed; `.env.example` is the shareable template.
+Set `DATABASE_URL` to Neon's pooled Postgres connection string (including its SSL options) and `DENIVAPX_BASE_URL` to change the API origin. Copy the full pooled URL from the Neon Console's **Connect** dialog. The server uses psycopg 3 and accepts Neon's standard `postgresql://` URL. Keep `.env` local and uncommitted; `.env.example` is the shareable template. For local-only development, `DATABASE_URL=sqlite:///./denivapx.db` is also supported.
 
-The first vertical slice provides `GET /health`, authenticated `POST /v1/images`, `POST /v1/images/bulk`, `GET /v1/images`, `DELETE /v1/images/{id}`, and `GET /v1/users/me`. Bulk requests send repeated `files` form fields and are capped by `MAX_BULK_UPLOAD_FILES`. Authentication currently uses the development bearer key from `.env`; production organization credentials, durable SQL models, quota accounting, R2 switching, audit logs, and background jobs remain follow-up work.
+The first vertical slice provides `GET /health`, authenticated `POST /v1/images`, `POST /v1/images/bulk`, `GET /v1/images`, `DELETE /v1/images/{id}`, and `GET /v1/users/me`. Image metadata is stored in the `images` table and the table is created on application startup; uploaded file contents remain in the configured storage provider. Bulk requests send repeated `files` form fields and are capped by `MAX_BULK_UPLOAD_FILES`. Authentication currently uses the development bearer key from `.env`; production organization credentials, schema migrations, quota accounting, R2 switching, audit logs, and background jobs remain follow-up work.
 
 ## Storage providers
 
