@@ -1,6 +1,6 @@
 # denivapx-server
 
-Clean Python API service boundary for Denivapx. The React dashboard remains at the repository root; this directory owns the API service.
+FastAPI service for Denivapx. It owns Neon Auth requests, workspace data, generated API keys, image metadata, request metrics, and image storage. The Next.js dashboard is in `denivapx-app/`.
 
 ## Run
 
@@ -13,20 +13,20 @@ cp .env.example .env
 uvicorn app.main:app --reload
 ```
 
-Set `DATABASE_URL` to Neon's pooled PostgreSQL connection string (including its SSL options) and `NEON_AUTH_BASE_URL` to the Managed Auth URL from your Neon branch. Set `PLATFORM_ADMIN_EMAIL` to the email that should receive the platform-admin role, and `FRONTEND_ORIGINS` to a comma-separated list of allowed frontend origins. Neon is managed PostgreSQL; the server connects through SQLAlchemy and psycopg 3 using the ordinary `postgresql://` URL. Keep `.env` local and uncommitted; `.env.example` is the shareable template. For local-only development, `DATABASE_URL=sqlite:///./denivapx.db` is also supported.
+Set `DATABASE_URL` to the pooled Neon PostgreSQL connection string, `NEON_AUTH_BASE_URL` to the branch's Managed Auth URL, `PLATFORM_ADMIN_EMAIL` to the verified administrator account, and `FRONTEND_ORIGINS` to the allowed frontend origins. The service uses SQLAlchemy and psycopg 3. SQLite is supported for local development. Keep `.env` local and uncommitted; `.env.example` is the shareable template.
 
-On Vercel, relative `STORAGE_ROOT` paths are redirected to `/tmp/denivapx-storage`. This lets the function start, but Vercel's temporary filesystem is not persistent; uploaded files can disappear between invocations. The R2 provider is not wired into the image service yet, so use persistent object storage before relying on hosted image uploads.
+The auth endpoints proxy sign-up, sign-in, session, and sign-out requests to Neon Managed Auth. Browser credentials and session cookies pass through this API; the frontend does not call Neon directly. The server assigns the admin role only to the configured verified email.
 
-The authentication API proxies sign-up, sign-in, session, and sign-out requests from the frontend to Neon Managed Auth. The browser sends credentials and receives the session cookie from this API; it does not call Neon Auth directly. The server checks the Neon session and assigns the platform-admin role only to the configured email (which must be email-verified); all other signed-in users receive the organization role.
+The first dashboard request creates an organization for a non-admin user and returns an initial generated API key once. Admins can create organizations and keys. API keys are organization-scoped, persisted only as hashes, and used as bearer tokens for SDK endpoints. There is no shared API-key environment fallback.
 
-The API also provides `GET /health`, authenticated `POST /v1/images`, `POST /v1/images/bulk`, `GET /v1/images`, `DELETE /v1/images/{id}`, and `GET /v1/users/me`. Image metadata is stored in the `images` table and the table is created on application startup; uploaded file contents remain in the configured storage provider. Bulk requests send repeated `files` form fields and are capped by `MAX_BULK_UPLOAD_FILES`. The image/SDK endpoints still use the temporary shared `DENIVAPX_API_KEY`; generated per-organization API keys and persistent organization records remain follow-up work and are separate from dashboard login.
+Dashboard data is provided by `GET /v1/dashboard`; related endpoints create organizations and keys, revoke keys, update settings, and upload/delete images. The SDK routes provide `POST /v1/images`, `POST /v1/images/bulk`, `GET /v1/images`, `DELETE /v1/images/{id}`, and `GET /v1/users/me`. Uploads enforce per-organization size and storage limits. The bulk endpoint accepts repeated `files` form fields and is capped by `MAX_BULK_UPLOAD_FILES`.
 
 ## Storage providers
 
-- `app/services/local_storage_provider.py` contains the reusable local filesystem adapter.
-- `app/services/r2_storage_provider.py` contains the Cloudflare R2 S3-compatible provider boundary. Its configuration remains in `.env.example` for the planned R2 integration; the current active storage service still uses local disk.
-- `app/services/storage_service.py` is the initial route-facing local provider used by the runnable slice.
+- `app/services/storage_service.py` selects local filesystem storage when R2 is not fully configured, and Cloudflare R2 when it is.
+- R2 requires `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME`, and `R2_ENDPOINT_URL`. `R2_PUBLIC_BASE_URL` is optional; without it, the service returns a time-limited signed delivery URL.
+- On Vercel, local filesystem uploads return `503` because the function filesystem is ephemeral. Configure R2 for hosted uploads.
 
-The provider separation means the API routes do not need to change when local storage is replaced by R2. R2 credentials belong only in environment variables and are never sent to organizations or SDK users.
+R2 credentials belong only in the server environment and are never sent to organizations or SDK users. The application creates missing tables at startup; schema changes to existing tables require an explicit migration.
 
 The old root-level `backend/` directory is intentionally removed. Keeping one canonical server tree avoids duplicate implementations and ambiguous import paths.

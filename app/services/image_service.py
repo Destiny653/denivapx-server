@@ -8,13 +8,13 @@ from sqlalchemy.orm import Session
 from app.config.settings import Settings
 from app.models.image import ImageRecord
 from app.schemas.image import ImageResponse
-from app.services.storage_service import LocalStorageService
+from app.services.storage_service import create_storage_service
 
 
 class ImageService:
     def __init__(self, settings: Settings):
         self.settings = settings
-        self.storage = LocalStorageService(settings)
+        self.storage = create_storage_service(settings)
 
     def upload(
         self,
@@ -27,7 +27,7 @@ class ImageService:
         description: str | None,
     ) -> ImageResponse:
         image_id = uuid4()
-        relative_path = self.storage.save(organization_id, image_id, filename, content)
+        relative_path = self.storage.save(organization_id, image_id, filename, content, content_type)
         record = ImageRecord(
             id=image_id,
             organization_id=organization_id,
@@ -49,17 +49,30 @@ class ImageService:
             raise
         return response
 
-    def list(self, db: Session, limit: int = 50, offset: int = 0) -> list[ImageResponse]:
+    def list(
+        self,
+        db: Session,
+        limit: int = 50,
+        offset: int = 0,
+        organization_id: str = "default",
+    ) -> list[ImageResponse]:
         records = db.scalars(
             select(ImageRecord)
+            .where(ImageRecord.organization_id == organization_id)
             .order_by(ImageRecord.created_at.desc(), ImageRecord.id.desc())
             .offset(offset)
             .limit(limit)
         )
         return [self._to_response(record) for record in records]
 
-    def delete(self, db: Session, image_id: UUID) -> bool:
-        record = db.get(ImageRecord, image_id)
+    def get(self, db: Session, image_id: UUID, organization_id: str | None = None) -> ImageRecord | None:
+        query = select(ImageRecord).where(ImageRecord.id == image_id)
+        if organization_id is not None:
+            query = query.where(ImageRecord.organization_id == organization_id)
+        return db.scalar(query)
+
+    def delete(self, db: Session, image_id: UUID, organization_id: str | None = None) -> bool:
+        record = self.get(db, image_id, organization_id)
         if record is None:
             return False
         object_key = record.object_key
@@ -73,7 +86,6 @@ class ImageService:
         return True
 
     def _to_response(self, record: ImageRecord) -> ImageResponse:
-        base_url = self.settings.denivapx_base_url.rstrip("/") if self.settings.denivapx_base_url else ""
         return ImageResponse(
             id=record.id,
             filename=record.filename,
@@ -81,6 +93,6 @@ class ImageService:
             description=record.description,
             content_type=record.content_type,
             size_bytes=record.size_bytes,
-            url=f"{base_url}/v1/images/{record.id}",
+            url=self.storage.delivery_url(record.object_key, record.id),
             created_at=record.created_at,
         )

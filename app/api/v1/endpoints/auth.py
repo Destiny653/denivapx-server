@@ -76,22 +76,21 @@ async def sign_out(request: Request) -> Response:
     return _auth_response(upstream)
 
 
-@router.get("/session")
-async def current_session(request: Request) -> Any:
+async def authenticated_user(request: Request) -> dict[str, str]:
     upstream = await _service().request("get-session", method="GET", request=request)
+    request.state.neon_auth_response = upstream
     if upstream.status_code >= 400:
-        response = Response(
-            status_code=upstream.status_code,
-            content=upstream.content,
-            media_type=upstream.headers.get("content-type"),
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required",
         )
-        _forward_cookies(upstream, response)
-        return response
-
     try:
         session_data = upstream.json()
     except ValueError as error:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Neon Auth returned an invalid session response") from error
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Neon Auth returned an invalid session response",
+        ) from error
 
     user = session_data.get("user") if isinstance(session_data, dict) else None
     if not isinstance(user, dict):
@@ -106,16 +105,24 @@ async def current_session(request: Request) -> Any:
     is_admin = email.casefold() == get_settings().platform_admin_email.strip().casefold()
     if is_admin and user.get("emailVerified") is not True:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Verify the platform-admin email before accessing the dashboard")
+    return {
+        "id": user_id,
+        "email": email,
+        "name": name,
+        "role": "admin" if is_admin else "organization",
+    }
+
+
+@router.get("/session")
+async def current_session(request: Request) -> Any:
+    user = await authenticated_user(request)
 
     response = JSONResponse(
         content={
-            "user": {
-                "id": user_id,
-                "email": email,
-                "name": name,
-                "role": "admin" if is_admin else "organization",
-            }
+            "user": user
         }
     )
-    _forward_cookies(upstream, response)
+    upstream = getattr(request.state, "neon_auth_response", None)
+    if upstream is not None:
+        _forward_cookies(upstream, response)
     return response

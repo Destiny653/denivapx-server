@@ -1,0 +1,425 @@
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+import re
+from secrets import token_urlsafe
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.api.v1.endpoints.auth import authenticated_user
+from app.config.database import get_db
+from app.config.settings import get_settings
+from app.models.api_key import ApiKeyRecord
+from app.models.image import ImageRecord
+from app.models.organization import OrganizationRecord
+from app.models.request_event import RequestEventRecord
+from app.services.image_service import ImageService
+from app.utils.file_validation import validate_upload
+
+router = APIRouter(prefix="/dashboard", tags=["dashboard"])
+
+
+class CreateOrganizationRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+
+
+class CreateApiKeyRequest(BaseModel):
+    organization_id: str | None = None
+    name: str = Field(default="Production key", min_length=1, max_length=255)
+
+
+class UpdateWorkspaceSettingsRequest(BaseModel):
+    organization_id: str | None = None
+    filename_strategy: str = Field(pattern="^(title|id)$")
+    max_upload_bytes: int = Field(ge=1_048_576, le=52_428_800)
+    storage_limit_bytes: int = Field(ge=1_073_741_824, le=53_687_091_200)
+
+
+def _slug(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", name.casefold()).strip("-") or "workspace"
+
+
+def _new_api_key(db: Session, organization_id: str, name: str) -> tuple[ApiKeyRecord, str]:
+    secret = f"dvx_live_{token_urlsafe(32)}"
+    record = ApiKeyRecord(
+        id=str(uuid4()),
+        organization_id=organization_id,
+        name=name,
+        key_hash=sha256(secret.encode()).hexdigest(),
+        prefix=secret[:16],
+        created_at=datetime.now(timezone.utc),
+    )
+    db.add(record)
+    return record, secret
+
+
+def _organization_json(
+    organization: OrganizationRecord,
+    image_count: int,
+    bytes_used: int,
+    last_active: datetime | None,
+    active_key_count: int,
+) -> dict[str, object]:
+    return {
+        "id": organization.id,
+        "name": organization.name,
+        "slug": organization.slug,
+        "initials": "".join(part[0] for part in organization.name.split() if part)[:2].upper(),
+        "color": "#c4c8c9",
+        "status": organization.status,
+        "access_key": f"{organization.id} · {active_key_count} active",
+        "created": organization.created_at.isoformat(),
+        "last_active": last_active.isoformat() if last_active else None,
+        "image_count": image_count,
+        "storage_used_bytes": bytes_used,
+        "storage_limit_bytes": organization.storage_limit_bytes,
+    }
+
+
+def _organization_summary(db: Session, organization: OrganizationRecord) -> dict[str, object]:
+    image_count, bytes_used = db.execute(
+        select(func.count(ImageRecord.id), func.coalesce(func.sum(ImageRecord.size_bytes), 0)).where(
+            ImageRecord.organization_id == organization.id
+        )
+    ).one()
+    last_active = db.scalar(
+        select(func.max(RequestEventRecord.created_at)).where(
+            RequestEventRecord.organization_id == organization.id
+        )
+    )
+    active_keys = db.scalar(
+        select(func.count(ApiKeyRecord.id)).where(
+            ApiKeyRecord.organization_id == organization.id,
+            ApiKeyRecord.revoked_at.is_(None),
+        )
+    )
+    return _organization_json(organization, image_count, bytes_used, last_active, active_keys or 0)
+
+
+def _get_workspace(
+    db: Session,
+    user: dict[str, str],
+    organization_id: str | None,
+) -> tuple[OrganizationRecord | None, str | None]:
+    if user["role"] == "admin":
+        if organization_id is None:
+            return None, None
+        organization = db.get(OrganizationRecord, organization_id)
+        if organization is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Organization not found")
+        return organization, None
+
+    organization = db.scalar(
+        select(OrganizationRecord).where(OrganizationRecord.owner_user_id == user["id"])
+    )
+    one_time_key = None
+    if organization is None:
+        organization_id = f"org_{uuid4().hex[:16]}"
+        base_slug = _slug(user["name"])
+        organization = OrganizationRecord(
+            id=organization_id,
+            owner_user_id=user["id"],
+            name=user["name"].strip() or user["email"].split("@")[0],
+            slug=f"{base_slug}-{uuid4().hex[:6]}",
+            status="active",
+            storage_limit_bytes=5 * 1024**3,
+            max_upload_bytes=get_settings().max_upload_bytes,
+            filename_strategy="title",
+            created_at=datetime.now(timezone.utc),
+        )
+        db.add(organization)
+        _, one_time_key = _new_api_key(db, organization.id, "Initial organization key")
+        db.commit()
+        db.refresh(organization)
+    return organization, one_time_key
+
+
+@router.get("")
+async def dashboard_data(
+    request: Request,
+    organization_id: str | None = None,
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    user = await authenticated_user(request)
+    selected, one_time_key = _get_workspace(db, user, organization_id)
+    if selected:
+        request.state.organization_id = selected.id
+    organizations: list[OrganizationRecord]
+    if user["role"] == "admin":
+        organizations = list(db.scalars(select(OrganizationRecord).order_by(OrganizationRecord.created_at.desc())))
+    else:
+        organizations = [selected] if selected else []
+
+    if user["role"] == "admin" and selected is None:
+        organization_ids = [organization.id for organization in organizations]
+        image_count, storage_bytes = db.execute(
+            select(func.count(ImageRecord.id), func.coalesce(func.sum(ImageRecord.size_bytes), 0)).where(
+                ImageRecord.organization_id.in_(organization_ids)
+            )
+        ).one() if organization_ids else (0, 0)
+        image_rows: list[ImageRecord] = []
+        keys: list[ApiKeyRecord] = []
+        settings_payload = None
+    else:
+        assert selected is not None
+        image_count, storage_bytes = db.execute(
+            select(func.count(ImageRecord.id), func.coalesce(func.sum(ImageRecord.size_bytes), 0)).where(
+                ImageRecord.organization_id == selected.id
+            )
+        ).one()
+        image_rows = list(
+            db.scalars(
+                select(ImageRecord)
+                .where(ImageRecord.organization_id == selected.id)
+                .order_by(ImageRecord.created_at.desc())
+                .limit(100)
+            )
+        )
+        keys = list(
+            db.scalars(
+                select(ApiKeyRecord)
+                .where(ApiKeyRecord.organization_id == selected.id)
+                .order_by(ApiKeyRecord.created_at.desc())
+            )
+        )
+        settings_payload = {
+            "filename_strategy": selected.filename_strategy,
+            "max_upload_bytes": selected.max_upload_bytes,
+            "storage_limit_bytes": selected.storage_limit_bytes,
+            "provider": "Cloudflare R2" if get_settings().r2_configured else "Local filesystem",
+            "allowed_extensions": sorted(get_settings().allowed_extension_set),
+        }
+
+    summaries = [_organization_summary(db, organization) for organization in organizations]
+    key_count = sum(key.revoked_at is None for key in keys)
+    event_scope = None
+    if selected:
+        event_scope = RequestEventRecord.organization_id == selected.id
+    elif user["role"] == "admin" and organizations:
+        event_scope = RequestEventRecord.organization_id.in_(
+            [organization.id for organization in organizations]
+        )
+    recent_requests = []
+    if event_scope is not None:
+        events = db.scalars(
+            select(RequestEventRecord)
+            .where(event_scope)
+            .order_by(RequestEventRecord.created_at.desc())
+            .limit(8)
+        )
+        recent_requests = [
+            {
+                "method": event.method,
+                "route": event.route,
+                "status": event.status_code,
+                "duration_ms": event.duration_ms,
+                "created_at": event.created_at.isoformat(),
+            }
+            for event in events
+        ]
+    image_service = ImageService(get_settings())
+    return {
+        "user": user,
+        "organization": _organization_summary(db, selected) if selected else None,
+        "organizations": summaries,
+        "images": [
+            image_service._to_response(record).model_dump(mode="json")
+            for record in image_rows
+        ],
+        "api_keys": [
+            {
+                "id": key.id,
+                "name": key.name,
+                "prefix": key.prefix,
+                "created_at": key.created_at.isoformat(),
+                "last_used_at": key.last_used_at.isoformat() if key.last_used_at else None,
+                "revoked": key.revoked_at is not None,
+            }
+            for key in keys
+        ],
+        "settings": settings_payload,
+        "storage_provider": "Cloudflare R2" if get_settings().r2_configured else "Local filesystem",
+        "metrics": {
+            "image_count": image_count,
+            "storage_bytes": storage_bytes,
+            "active_api_keys": key_count,
+            "requests_30d": db.scalar(
+                select(func.count(RequestEventRecord.id)).where(
+                    RequestEventRecord.organization_id == selected.id if selected else RequestEventRecord.organization_id.is_not(None),
+                    RequestEventRecord.created_at >= datetime.now(timezone.utc) - timedelta(days=30),
+                )
+            ) or 0,
+        },
+        "recent_requests": recent_requests,
+        "one_time_key": one_time_key,
+    }
+
+
+@router.post("/organizations", status_code=status.HTTP_201_CREATED)
+async def create_organization(
+    payload: CreateOrganizationRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    user = await authenticated_user(request)
+    if user["role"] != "admin":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Platform administrator access required")
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Organization name is required")
+    organization = OrganizationRecord(
+        id=f"org_{uuid4().hex[:16]}",
+        owner_user_id=None,
+        name=name,
+        slug=f"{_slug(name)}-{uuid4().hex[:6]}",
+        status="active",
+        storage_limit_bytes=5 * 1024**3,
+        max_upload_bytes=get_settings().max_upload_bytes,
+        filename_strategy="title",
+        created_at=datetime.now(timezone.utc),
+    )
+    request.state.organization_id = organization.id
+    db.add(organization)
+    key, raw_key = _new_api_key(db, organization.id, "Initial organization key")
+    db.commit()
+    db.refresh(organization)
+    summary = _organization_summary(db, organization)
+    summary["one_time_key"] = raw_key
+    return summary
+
+
+@router.post("/api-keys", status_code=status.HTTP_201_CREATED)
+async def create_api_key(
+    payload: CreateApiKeyRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    user = await authenticated_user(request)
+    organization, _ = _get_workspace(db, user, payload.organization_id)
+    if organization is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Select an organization before creating a key")
+    request.state.organization_id = organization.id
+    key, raw_key = _new_api_key(db, organization.id, payload.name.strip())
+    db.commit()
+    return {"id": key.id, "name": key.name, "prefix": key.prefix, "token": raw_key}
+
+
+@router.delete("/api-keys/{key_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def revoke_api_key(
+    key_id: str,
+    request: Request,
+    organization_id: str | None = None,
+    db: Session = Depends(get_db),
+) -> None:
+    user = await authenticated_user(request)
+    organization, _ = _get_workspace(db, user, organization_id)
+    if organization is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Select an organization before revoking a key")
+    request.state.organization_id = organization.id
+    key = db.scalar(
+        select(ApiKeyRecord).where(
+            ApiKeyRecord.id == key_id,
+            ApiKeyRecord.organization_id == organization.id,
+        )
+    )
+    if key is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="API key not found")
+    key.revoked_at = datetime.now(timezone.utc)
+    db.commit()
+
+
+@router.patch("/settings")
+async def update_workspace_settings(
+    payload: UpdateWorkspaceSettingsRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    user = await authenticated_user(request)
+    organization, _ = _get_workspace(db, user, payload.organization_id)
+    if organization is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Select an organization before updating settings")
+    request.state.organization_id = organization.id
+    used_bytes = db.scalar(
+        select(func.coalesce(func.sum(ImageRecord.size_bytes), 0)).where(
+            ImageRecord.organization_id == organization.id
+        )
+    ) or 0
+    if payload.storage_limit_bytes < used_bytes:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Storage limit cannot be lower than current usage")
+    organization.filename_strategy = payload.filename_strategy
+    organization.max_upload_bytes = payload.max_upload_bytes
+    organization.storage_limit_bytes = payload.storage_limit_bytes
+    db.commit()
+    return {
+        "filename_strategy": organization.filename_strategy,
+        "max_upload_bytes": organization.max_upload_bytes,
+        "storage_limit_bytes": organization.storage_limit_bytes,
+        "provider": "Cloudflare R2" if get_settings().r2_configured else "Local filesystem",
+        "allowed_extensions": sorted(get_settings().allowed_extension_set),
+    }
+
+
+@router.post("/images", status_code=status.HTTP_201_CREATED)
+async def dashboard_upload_images(
+    request: Request,
+    files: list[UploadFile] = File(...),
+    title: str | None = Form(default=None),
+    description: str | None = Form(default=None),
+    organization_id: str | None = Form(default=None),
+    db: Session = Depends(get_db),
+) -> list[dict[str, object]]:
+    user = await authenticated_user(request)
+    organization, _ = _get_workspace(db, user, organization_id)
+    if organization is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Select an organization before uploading images")
+    request.state.organization_id = organization.id
+    settings = get_settings()
+    if not files:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="At least one image is required")
+    if len(files) > settings.max_bulk_upload_files:
+        raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=f"A bulk request may contain at most {settings.max_bulk_upload_files} images")
+    upload_settings = settings.model_copy(update={"max_upload_bytes": organization.max_upload_bytes})
+    contents: list[tuple[UploadFile, bytes]] = []
+    for uploaded_file in files:
+        contents.append((uploaded_file, await validate_upload(uploaded_file, upload_settings)))
+    uploaded_bytes = sum(len(content) for _, content in contents)
+    current_bytes = db.scalar(
+        select(func.coalesce(func.sum(ImageRecord.size_bytes), 0)).where(
+            ImageRecord.organization_id == organization.id
+        )
+    ) or 0
+    if current_bytes + uploaded_bytes > organization.storage_limit_bytes:
+        raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="Organization storage limit exceeded")
+    image_service = ImageService(settings)
+    images = [
+        image_service.upload(
+            db,
+            organization.id,
+            uploaded_file.filename or "upload",
+            uploaded_file.content_type or "application/octet-stream",
+            content,
+            title,
+            description,
+        )
+        for uploaded_file, content in contents
+    ]
+    return [image.model_dump(mode="json") for image in images]
+
+
+@router.delete("/images/{image_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def dashboard_delete_image(
+    image_id: UUID,
+    request: Request,
+    organization_id: str | None = None,
+    db: Session = Depends(get_db),
+) -> None:
+    user = await authenticated_user(request)
+    organization, _ = _get_workspace(db, user, organization_id)
+    if organization is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Select an organization before deleting images")
+    request.state.organization_id = organization.id
+    if not ImageService(get_settings()).delete(db, image_id, organization.id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found")

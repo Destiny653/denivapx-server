@@ -1,11 +1,15 @@
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi.responses import FileResponse, RedirectResponse
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.api.dependencies import require_api_key
+from app.api.dependencies import ApiKeyPrincipal, require_api_key
 from app.config.database import get_db
 from app.config.settings import get_settings
+from app.models.image import ImageRecord
+from app.models.organization import OrganizationRecord
 from app.schemas.image import ImageResponse
 from app.services.image_service import ImageService
 from app.utils.file_validation import validate_upload
@@ -19,12 +23,24 @@ async def upload_image(
     file: UploadFile = File(...),
     title: str | None = Form(default=None),
     description: str | None = Form(default=None),
-    _: str = Depends(require_api_key),
+    principal: ApiKeyPrincipal = Depends(require_api_key),
     db: Session = Depends(get_db),
 ) -> ImageResponse:
     settings = get_settings()
+    organization = db.get(OrganizationRecord, principal.organization_id)
+    if organization:
+        settings = settings.model_copy(update={"max_upload_bytes": organization.max_upload_bytes})
+        used_bytes = db.scalar(
+            select(func.coalesce(func.sum(ImageRecord.size_bytes), 0)).where(
+                ImageRecord.organization_id == organization.id
+            )
+        ) or 0
+    else:
+        used_bytes = 0
     content = await validate_upload(file, settings)
-    return _service.upload(db, "default", file.filename or "upload", file.content_type or "application/octet-stream", content, title, description)
+    if organization and used_bytes + len(content) > organization.storage_limit_bytes:
+        raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="Organization storage limit exceeded")
+    return _service.upload(db, principal.organization_id, file.filename or "upload", file.content_type or "application/octet-stream", content, title, description)
 
 
 @router.post("/bulk", response_model=list[ImageResponse], status_code=status.HTTP_201_CREATED)
@@ -32,18 +48,32 @@ async def upload_images(
     files: list[UploadFile] = File(...),
     title: str | None = Form(default=None),
     description: str | None = Form(default=None),
-    _: str = Depends(require_api_key),
+    principal: ApiKeyPrincipal = Depends(require_api_key),
     db: Session = Depends(get_db),
 ) -> list[ImageResponse]:
     settings = get_settings()
     if not files:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="At least one image is required")
     if len(files) > settings.max_bulk_upload_files:
-        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail=f"A bulk request may contain at most {settings.max_bulk_upload_files} images")
-    uploaded: list[ImageResponse] = []
+        raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=f"A bulk request may contain at most {settings.max_bulk_upload_files} images")
+    organization = db.get(OrganizationRecord, principal.organization_id)
+    if organization:
+        settings = settings.model_copy(update={"max_upload_bytes": organization.max_upload_bytes})
+    contents: list[tuple[UploadFile, bytes]] = []
     for file in files:
         content = await validate_upload(file, settings)
-        uploaded.append(_service.upload(db, "default", file.filename or "upload", file.content_type or "application/octet-stream", content, title, description))
+        contents.append((file, content))
+    if organization:
+        used_bytes = db.scalar(
+            select(func.coalesce(func.sum(ImageRecord.size_bytes), 0)).where(
+                ImageRecord.organization_id == organization.id
+            )
+        ) or 0
+        if used_bytes + sum(len(content) for _, content in contents) > organization.storage_limit_bytes:
+            raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="Organization storage limit exceeded")
+    uploaded: list[ImageResponse] = []
+    for file, content in contents:
+        uploaded.append(_service.upload(db, principal.organization_id, file.filename or "upload", file.content_type or "application/octet-stream", content, title, description))
     return uploaded
 
 
@@ -51,13 +81,33 @@ async def upload_images(
 def list_images(
     limit: int = Query(default=50, ge=1, le=100, description="Maximum number of images to return."),
     offset: int = Query(default=0, ge=0, le=1_000_000, description="Number of matching images to skip."),
-    _: str = Depends(require_api_key),
+    principal: ApiKeyPrincipal = Depends(require_api_key),
     db: Session = Depends(get_db),
 ) -> list[ImageResponse]:
-    return _service.list(db, limit=limit, offset=offset)
+    return _service.list(db, limit=limit, offset=offset, organization_id=principal.organization_id)
+
+
+@router.get("/{image_id}/file")
+def deliver_image(
+    image_id: UUID,
+    db: Session = Depends(get_db),
+):
+    record = _service.get(db, image_id)
+    if record is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found")
+    if get_settings().r2_configured:
+        return RedirectResponse(_service.storage.delivery_url(record.object_key, record.id))
+    path = _service.storage.file_path(record.object_key)
+    if not path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image file not found")
+    return FileResponse(path, media_type=record.content_type)
 
 
 @router.delete("/{image_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_image(image_id: UUID, _: str = Depends(require_api_key), db: Session = Depends(get_db)) -> None:
-    if not _service.delete(db, image_id):
+def delete_image(
+    image_id: UUID,
+    principal: ApiKeyPrincipal = Depends(require_api_key),
+    db: Session = Depends(get_db),
+) -> None:
+    if not _service.delete(db, image_id, principal.organization_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found")

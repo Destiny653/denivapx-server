@@ -18,7 +18,6 @@ class Settings(BaseSettings):
     max_upload_bytes: int = 10 * 1024 * 1024
     max_bulk_upload_files: int = 20
     allowed_extensions: str = "jpg,jpeg,png,gif,webp"
-    denivapx_api_key: str = "dev_org_key_change_me"
     r2_account_id: str | None = None
     r2_access_key_id: str | None = None
     r2_secret_access_key: str | None = None
@@ -34,6 +33,19 @@ class Settings(BaseSettings):
         if os.getenv("VERCEL") == "1" and not value.is_absolute():
             return Path("/tmp/denivapx-storage") / value
         return value
+
+    @property
+    def r2_configured(self) -> bool:
+        return all(
+            value and value.strip()
+            for value in (
+                self.r2_account_id,
+                self.r2_access_key_id,
+                self.r2_secret_access_key,
+                self.r2_bucket_name,
+                self.r2_endpoint_url,
+            )
+        )
 
     @property
     def allowed_extension_set(self) -> set[str]:
