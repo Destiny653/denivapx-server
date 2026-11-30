@@ -189,6 +189,141 @@ def test_admin_dashboard_includes_live_organization_activity(
     assert response.json()["metrics"]["requests_30d"] >= 1
 
 
+def test_authenticated_user_can_create_and_select_multiple_workspaces(
+    client: TestClient,
+    test_engine: Engine,
+    monkeypatch,
+) -> None:
+    user_id = str(uuid4())
+    monkeypatch.setattr(auth_module, "_service", lambda: StubAuthService(_session_user(user_id)))
+    first = client.get("/v1/dashboard").json()
+
+    created_workspaces = []
+    for index in range(12):
+        response = client.post(
+            "/v1/dashboard/organizations",
+            json={"name": f"Team {index}"},
+        )
+        assert response.status_code == 201
+        created_workspaces.append(response.json())
+        assert response.json()["one_time_key"].startswith("dvx_live_")
+
+    selected = client.get(
+        f"/v1/dashboard?organization_id={created_workspaces[5]['id']}"
+    )
+
+    assert selected.status_code == 200
+    result = selected.json()
+    assert result["organization"]["id"] == created_workspaces[5]["id"]
+    assert {workspace["id"] for workspace in result["organizations"]} == {
+        first["organization"]["id"],
+        *(workspace["id"] for workspace in created_workspaces),
+    }
+    with Session(test_engine) as db:
+        organizations = list(
+            db.scalars(
+                select(OrganizationRecord).where(
+                    OrganizationRecord.owner_user_id == user_id
+                )
+            )
+        )
+        assert len(organizations) == 13
+        assert all(workspace.owner_user_id == user_id for workspace in organizations)
+
+
+def test_users_cannot_access_another_users_workspace(
+    client: TestClient,
+    monkeypatch,
+) -> None:
+    owner_id = str(uuid4())
+    monkeypatch.setattr(auth_module, "_service", lambda: StubAuthService(_session_user(owner_id)))
+    owner_dashboard = client.get("/v1/dashboard").json()
+    organization_id = owner_dashboard["organization"]["id"]
+
+    other_user_id = str(uuid4())
+    monkeypatch.setattr(auth_module, "_service", lambda: StubAuthService(_session_user(other_user_id)))
+    assert client.get(f"/v1/dashboard?organization_id={organization_id}").status_code == 404
+    assert client.post(
+        "/v1/dashboard/api-keys",
+        json={"organization_id": organization_id},
+    ).status_code == 404
+    assert client.patch(
+        "/v1/dashboard/settings",
+        json={
+            "organization_id": organization_id,
+            "filename_strategy": "title",
+            "max_upload_bytes": 10 * 1024**2,
+            "storage_limit_bytes": 5 * 1024**3,
+        },
+    ).status_code == 404
+    assert client.post(
+        "/v1/dashboard/images",
+        data={"organization_id": organization_id},
+        files=[("files", ("foreign.png", b"image-bytes", "image/png"))],
+    ).status_code == 404
+
+
+def test_api_keys_isolate_images_between_workspaces(
+    client: TestClient,
+    monkeypatch,
+) -> None:
+    user_id = str(uuid4())
+    monkeypatch.setattr(auth_module, "_service", lambda: StubAuthService(_session_user(user_id)))
+    first_workspace = client.get("/v1/dashboard").json()
+    first_token = first_workspace["one_time_key"]
+    second_workspace = client.post(
+        "/v1/dashboard/organizations",
+        json={"name": "Second private workspace"},
+    ).json()
+    second_token = second_workspace["one_time_key"]
+
+    first_upload = client.post(
+        "/v1/images",
+        headers={"Authorization": f"Bearer {first_token}"},
+        files={"file": ("first.png", b"first", "image/png")},
+    )
+    second_upload = client.post(
+        "/v1/images",
+        headers={"Authorization": f"Bearer {second_token}"},
+        files={"file": ("second.png", b"second", "image/png")},
+    )
+
+    first_listing = client.get(
+        "/v1/images",
+        headers={"Authorization": f"Bearer {first_token}"},
+    ).json()
+    second_listing = client.get(
+        "/v1/images",
+        headers={"Authorization": f"Bearer {second_token}"},
+    ).json()
+
+    assert first_upload.status_code == second_upload.status_code == 201
+    assert [image["id"] for image in first_listing] == [first_upload.json()["id"]]
+    assert [image["id"] for image in second_listing] == [second_upload.json()["id"]]
+
+
+def test_admin_created_workspace_is_owned_by_admin_creator(
+    client: TestClient,
+    test_engine: Engine,
+    monkeypatch,
+) -> None:
+    admin_id = str(uuid4())
+    monkeypatch.setattr(auth_module, "_service", lambda: StubAuthService(_session_user(admin_id, email="admin@example.com")))
+    monkeypatch.setattr(
+        auth_module,
+        "get_settings",
+        lambda: Settings(_env_file=None, platform_admin_email="admin@example.com"),
+    )
+
+    response = client.post("/v1/dashboard/organizations", json={"name": "Admin workspace"})
+
+    assert response.status_code == 201
+    with Session(test_engine) as db:
+        organization = db.get(OrganizationRecord, response.json()["id"])
+        assert organization is not None
+        assert organization.owner_user_id == admin_id
+
+
 def test_dashboard_upload_persists_uploaded_file_and_metadata(
     client: TestClient,
     test_engine: Engine,

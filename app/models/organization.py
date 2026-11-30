@@ -10,7 +10,7 @@ class OrganizationRecord(Base):
     __tablename__ = "organizations"
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    owner_user_id: Mapped[str | None] = mapped_column(String(255), unique=True, index=True)
+    owner_user_id: Mapped[str | None] = mapped_column(String(255), index=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     slug: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="active")

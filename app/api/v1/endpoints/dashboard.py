@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.v1.endpoints.auth import authenticated_user
@@ -79,24 +80,56 @@ def _organization_json(
     }
 
 
-def _organization_summary(db: Session, organization: OrganizationRecord) -> dict[str, object]:
-    image_count, bytes_used = db.execute(
-        select(func.count(ImageRecord.id), func.coalesce(func.sum(ImageRecord.size_bytes), 0)).where(
-            ImageRecord.organization_id == organization.id
+def _organization_summaries(
+    db: Session,
+    organizations: list[OrganizationRecord],
+) -> list[dict[str, object]]:
+    organization_ids = [organization.id for organization in organizations]
+    if not organization_ids:
+        return []
+
+    image_stats = {
+        organization_id: (image_count, bytes_used)
+        for organization_id, image_count, bytes_used in db.execute(
+            select(
+                ImageRecord.organization_id,
+                func.count(ImageRecord.id),
+                func.coalesce(func.sum(ImageRecord.size_bytes), 0),
+            )
+            .where(ImageRecord.organization_id.in_(organization_ids))
+            .group_by(ImageRecord.organization_id)
         )
-    ).one()
-    last_active = db.scalar(
-        select(func.max(RequestEventRecord.created_at)).where(
-            RequestEventRecord.organization_id == organization.id
-        )
+    }
+    activity_stats = dict(
+        db.execute(
+            select(
+                RequestEventRecord.organization_id,
+                func.max(RequestEventRecord.created_at),
+            )
+            .where(RequestEventRecord.organization_id.in_(organization_ids))
+            .group_by(RequestEventRecord.organization_id)
+        ).all()
     )
-    active_keys = db.scalar(
-        select(func.count(ApiKeyRecord.id)).where(
-            ApiKeyRecord.organization_id == organization.id,
-            ApiKeyRecord.revoked_at.is_(None),
-        )
+    key_stats = dict(
+        db.execute(
+            select(ApiKeyRecord.organization_id, func.count(ApiKeyRecord.id))
+            .where(
+                ApiKeyRecord.organization_id.in_(organization_ids),
+                ApiKeyRecord.revoked_at.is_(None),
+            )
+            .group_by(ApiKeyRecord.organization_id)
+        ).all()
     )
-    return _organization_json(organization, image_count, bytes_used, last_active, active_keys or 0)
+
+    return [
+        _organization_json(
+            organization,
+            *image_stats.get(organization.id, (0, 0)),
+            activity_stats.get(organization.id),
+            key_stats.get(organization.id, 0),
+        )
+        for organization in organizations
+    ]
 
 
 def _get_workspace(
@@ -112,28 +145,46 @@ def _get_workspace(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Organization not found")
         return organization, None
 
-    organization = db.scalar(
-        select(OrganizationRecord).where(OrganizationRecord.owner_user_id == user["id"])
+    organizations_query = select(OrganizationRecord).where(
+        OrganizationRecord.owner_user_id == user["id"]
     )
-    one_time_key = None
-    if organization is None:
-        organization_id = f"org_{uuid4().hex[:16]}"
-        base_slug = _slug(user["name"])
-        organization = OrganizationRecord(
-            id=organization_id,
-            owner_user_id=user["id"],
-            name=user["name"].strip() or user["email"].split("@")[0],
-            slug=f"{base_slug}-{uuid4().hex[:6]}",
-            status="active",
-            storage_limit_bytes=5 * 1024**3,
-            max_upload_bytes=get_settings().max_upload_bytes,
-            filename_strategy="title",
-            created_at=datetime.now(timezone.utc),
+    if organization_id is not None:
+        organization = db.scalar(
+            organizations_query.where(OrganizationRecord.id == organization_id)
         )
-        db.add(organization)
-        _, one_time_key = _new_api_key(db, organization.id, "Initial organization key")
+        if organization is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Organization not found")
+        return organization, None
+
+    organization = db.scalar(
+        organizations_query.order_by(OrganizationRecord.created_at.desc(), OrganizationRecord.id)
+    )
+    if organization is not None:
+        return organization, None
+
+    bootstrap_id = f"org_{sha256(user['id'].encode()).hexdigest()[:32]}"
+    organization = OrganizationRecord(
+        id=bootstrap_id,
+        owner_user_id=user["id"],
+        name=user["name"].strip() or user["email"].split("@")[0],
+        slug=f"{_slug(user['name'])}-{uuid4().hex[:12]}",
+        status="active",
+        storage_limit_bytes=5 * 1024**3,
+        max_upload_bytes=get_settings().max_upload_bytes,
+        filename_strategy="title",
+        created_at=datetime.now(timezone.utc),
+    )
+    db.add(organization)
+    _, one_time_key = _new_api_key(db, organization.id, "Initial organization key")
+    try:
         db.commit()
-        db.refresh(organization)
+    except IntegrityError:
+        db.rollback()
+        organization = db.get(OrganizationRecord, bootstrap_id)
+        if organization is None:
+            raise
+        return organization, None
+    db.refresh(organization)
     return organization, one_time_key
 
 
@@ -151,7 +202,13 @@ async def dashboard_data(
     if user["role"] == "admin":
         organizations = list(db.scalars(select(OrganizationRecord).order_by(OrganizationRecord.created_at.desc())))
     else:
-        organizations = [selected] if selected else []
+        organizations = list(
+            db.scalars(
+                select(OrganizationRecord)
+                .where(OrganizationRecord.owner_user_id == user["id"])
+                .order_by(OrganizationRecord.created_at.desc(), OrganizationRecord.id)
+            )
+        )
 
     if user["role"] == "admin" and selected is None:
         organization_ids = [organization.id for organization in organizations]
@@ -193,7 +250,7 @@ async def dashboard_data(
             "allowed_extensions": sorted(get_settings().allowed_extension_set),
         }
 
-    summaries = [_organization_summary(db, organization) for organization in organizations]
+    summaries = _organization_summaries(db, organizations)
     key_count = sum(key.revoked_at is None for key in keys)
     event_scope = None
     if selected:
@@ -221,9 +278,13 @@ async def dashboard_data(
             for event in events
         ]
     image_service = ImageService(get_settings())
+    selected_summary = next(
+        (summary for summary in summaries if summary["id"] == selected.id),
+        None,
+    ) if selected else None
     return {
         "user": user,
-        "organization": _organization_summary(db, selected) if selected else None,
+        "organization": selected_summary,
         "organizations": summaries,
         "images": [
             image_service._to_response(record).model_dump(mode="json")
@@ -245,7 +306,16 @@ async def dashboard_data(
         "metrics": {
             "image_count": image_count,
             "storage_bytes": storage_bytes,
-            "active_api_keys": key_count,
+            "active_api_keys": key_count if selected else (
+                db.scalar(
+                    select(func.count(ApiKeyRecord.id)).where(
+                        ApiKeyRecord.organization_id.in_(
+                            [organization.id for organization in organizations]
+                        ),
+                        ApiKeyRecord.revoked_at.is_(None),
+                    )
+                ) or 0
+            ),
             "requests_30d": db.scalar(
                 select(func.count(RequestEventRecord.id)).where(
                     RequestEventRecord.organization_id == selected.id if selected else RequestEventRecord.organization_id.is_not(None),
@@ -265,14 +335,12 @@ async def create_organization(
     db: Session = Depends(get_db),
 ) -> dict[str, object]:
     user = await authenticated_user(request)
-    if user["role"] != "admin":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Platform administrator access required")
     name = payload.name.strip()
     if not name:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Organization name is required")
     organization = OrganizationRecord(
         id=f"org_{uuid4().hex[:16]}",
-        owner_user_id=None,
+        owner_user_id=user["id"],
         name=name,
         slug=f"{_slug(name)}-{uuid4().hex[:6]}",
         status="active",
@@ -286,7 +354,7 @@ async def create_organization(
     key, raw_key = _new_api_key(db, organization.id, "Initial organization key")
     db.commit()
     db.refresh(organization)
-    summary = _organization_summary(db, organization)
+    summary = _organization_summaries(db, [organization])[0]
     summary["one_time_key"] = raw_key
     return summary
 
