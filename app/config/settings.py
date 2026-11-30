@@ -9,6 +9,9 @@ class Settings(BaseSettings):
     api_prefix: str = "/v1"
     denivapx_base_url: str | None = None
     database_url: str = "sqlite:///./denivapx.db"
+    neon_auth_base_url: str | None = None
+    platform_admin_email: str = "fokundem653@gmail.com"
+    frontend_origins: str = "http://localhost:3000"
     storage_root: Path = Path("./storage")
     max_upload_bytes: int = 10 * 1024 * 1024
     max_bulk_upload_files: int = 20
