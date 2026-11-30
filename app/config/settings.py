@@ -1,6 +1,8 @@
 from functools import lru_cache
+import os
 from pathlib import Path
 
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -12,7 +14,7 @@ class Settings(BaseSettings):
     neon_auth_base_url: str | None = None
     platform_admin_email: str = "fokundem653@gmail.com"
     frontend_origins: str = "http://localhost:3000"
-    storage_root: Path = Path("./storage")
+    storage_root: Path = Field(default=Path("./storage"), validate_default=True)
     max_upload_bytes: int = 10 * 1024 * 1024
     max_bulk_upload_files: int = 20
     allowed_extensions: str = "jpg,jpeg,png,gif,webp"
@@ -25,6 +27,13 @@ class Settings(BaseSettings):
     r2_public_base_url: str | None = None
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    @field_validator("storage_root")
+    @classmethod
+    def use_writable_vercel_directory(cls, value: Path) -> Path:
+        if os.getenv("VERCEL") == "1" and not value.is_absolute():
+            return Path("/tmp/denivapx-storage") / value
+        return value
 
     @property
     def allowed_extension_set(self) -> set[str]:
