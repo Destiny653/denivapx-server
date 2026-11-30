@@ -175,6 +175,7 @@ def _get_workspace(
         created_at=datetime.now(timezone.utc),
     )
     db.add(organization)
+    db.flush()
     _, one_time_key = _new_api_key(db, organization.id, "Initial organization key")
     try:
         db.commit()
@@ -351,6 +352,7 @@ async def create_organization(
     )
     request.state.organization_id = organization.id
     db.add(organization)
+    db.flush()
     key, raw_key = _new_api_key(db, organization.id, "Initial organization key")
     db.commit()
     db.refresh(organization)
