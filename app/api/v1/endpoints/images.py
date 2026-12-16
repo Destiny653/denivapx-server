@@ -166,6 +166,62 @@ def deliver_image(
     return FileResponse(path, media_type=target_content_type, headers=headers)
 
 
+@router.post("/bulk/delete")
+@router.delete("/bulk")
+def bulk_delete_images(
+    payload: dict[str, object],
+    principal: ApiKeyPrincipal = Depends(require_api_key),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    raw_ids = payload.get("image_ids") if isinstance(payload, dict) else None
+    if raw_ids is None and isinstance(payload, dict):
+        raw_ids = payload.get("ids")
+    if not isinstance(raw_ids, list) or len(raw_ids) == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Provide at least one image ID in image_ids",
+        )
+    if len(raw_ids) > 100:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="A bulk delete request may contain at most 100 image IDs",
+        )
+
+    seen: set[str] = set()
+    unique_ids: list[str] = []
+    for item in raw_ids:
+        if isinstance(item, str):
+            cleaned = item.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                unique_ids.append(cleaned)
+
+    if not unique_ids:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Provide at least one valid image ID",
+        )
+
+    deleted_ids: list[str] = []
+    not_found_ids: list[str] = []
+    for raw_id in unique_ids:
+        try:
+            parsed_uuid = UUID(raw_id)
+        except ValueError:
+            not_found_ids.append(raw_id)
+            continue
+        if _service.delete(db, parsed_uuid, principal.organization_id):
+            deleted_ids.append(raw_id)
+        else:
+            not_found_ids.append(raw_id)
+
+    return {
+        "deleted_ids": deleted_ids,
+        "not_found_ids": not_found_ids,
+        "deleted_count": len(deleted_ids),
+    }
+
+
 @router.delete("/{image_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_image(
     image_id: UUID,
