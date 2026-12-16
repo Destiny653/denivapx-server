@@ -5,8 +5,12 @@ from pathlib import Path
 VARIANT_TARGETS: list[tuple[str, int]] = [
     ("thumb", 320),
     ("medium", 800),
-    ("large", 1600),
 ]
+
+ON_DEMAND_VARIANT_WIDTHS: dict[str, int] = {
+    "thumb": 320,
+    "medium": 800,
+}
 
 FORMAT_MAP: dict[str, tuple[str, str, str]] = {
     "webp": (".webp", "image/webp", "WEBP"),
@@ -157,36 +161,6 @@ def process_image_bytes(
             primary_w, primary_h = working.size
 
             variants: list[ProcessedVariant] = []
-            if options.generate_variants and pil_fmt != "GIF":
-                for variant_name, max_variant_w in VARIANT_TARGETS:
-                    if primary_w <= max_variant_w and variant_name != "thumb":
-                        continue
-                    try:
-                        var_img = working.copy()
-                        if var_img.width > max_variant_w:
-                            ratio = max_variant_w / float(var_img.width)
-                            var_h = max(1, int(round(var_img.height * ratio)))
-                            var_img = var_img.resize((max_variant_w, var_h), PilImage.Resampling.LANCZOS)
-                        var_bytes = _encode_pil_image(
-                            var_img,
-                            pil_fmt=pil_fmt,
-                            quality=options.compression_quality,
-                            lossless=options.lossless,
-                            exif_bytes=None if options.strip_exif else raw_exif,
-                        )
-                        variants.append(
-                            ProcessedVariant(
-                                name=variant_name,
-                                width=var_img.width,
-                                height=var_img.height,
-                                size_bytes=len(var_bytes),
-                                content_type=content_type,
-                                ext=ext,
-                                data=var_bytes,
-                            )
-                        )
-                    except Exception:
-                        continue
 
             stem = Path(original_filename).stem or "upload"
             return ProcessedImage(
@@ -212,3 +186,59 @@ def process_image_bytes(
             exif_stripped=False,
             variants=[],
         )
+
+
+def generate_variant_bytes(
+    raw_bytes: bytes,
+    variant_name: str,
+    fallback_content_type: str = "image/webp",
+    quality: int = 82,
+    lossless: bool = False,
+) -> ProcessedVariant | None:
+    """Process a stored converted image on-demand into thumb (320w) or medium (800w)."""
+    max_variant_w = ON_DEMAND_VARIANT_WIDTHS.get(variant_name)
+    if max_variant_w is None:
+        return None
+    try:
+        from PIL import Image as PilImage
+    except ImportError:
+        return None
+
+    try:
+        with PilImage.open(BytesIO(raw_bytes)) as src:
+            detected_fmt = (src.format or "").lower()
+            if detected_fmt == "gif":
+                return None
+            if detected_fmt not in FORMAT_MAP:
+                if "png" in fallback_content_type:
+                    detected_fmt = "png"
+                elif "jpeg" in fallback_content_type or "jpg" in fallback_content_type:
+                    detected_fmt = "jpeg"
+                elif "avif" in fallback_content_type:
+                    detected_fmt = "avif"
+                else:
+                    detected_fmt = "webp"
+            ext, content_type, pil_fmt = FORMAT_MAP[detected_fmt]
+            working = src.copy()
+            if working.width > max_variant_w:
+                ratio = max_variant_w / float(working.width)
+                var_h = max(1, int(round(working.height * ratio)))
+                working = working.resize((max_variant_w, var_h), PilImage.Resampling.LANCZOS)
+            var_bytes = _encode_pil_image(
+                working,
+                pil_fmt=pil_fmt,
+                quality=quality,
+                lossless=lossless,
+                exif_bytes=None,
+            )
+            return ProcessedVariant(
+                name=variant_name,
+                width=working.width,
+                height=working.height,
+                size_bytes=len(var_bytes),
+                content_type=content_type,
+                ext=ext,
+                data=var_bytes,
+            )
+    except Exception:
+        return None

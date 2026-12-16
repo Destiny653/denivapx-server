@@ -336,7 +336,7 @@ async def dashboard_data(
         "organization": selected_summary,
         "organizations": summaries,
         "images": [
-            image_service._to_response(record).model_dump(mode="json")
+            image_service._to_response(record, organization=selected).model_dump(mode="json")
             for record in image_rows
         ],
         "api_keys": [
@@ -604,26 +604,6 @@ async def dashboard_reoptimize_images(
             processed.content_type,
         )
 
-        new_stored_variants: list[dict[str, object]] = []
-        for variant in processed.variants:
-            variant_key = image_service.storage.save(
-                organization.id,
-                f"{record.id}-{variant.name}",
-                f"{variant.name}{variant.ext}",
-                variant.data,
-                variant.content_type,
-            )
-            new_stored_variants.append(
-                {
-                    "name": variant.name,
-                    "object_key": variant_key,
-                    "width": variant.width,
-                    "height": variant.height,
-                    "size_bytes": variant.size_bytes,
-                    "content_type": variant.content_type,
-                }
-            )
-
         record.object_key = new_key
         record.filename = processed.filename
         record.content_type = processed.content_type
@@ -633,20 +613,18 @@ async def dashboard_reoptimize_images(
         record.width = processed.width or record.width
         record.height = processed.height or record.height
         record.exif_stripped = processed.exif_stripped
-        record.variants_json = json.dumps(new_stored_variants) if new_stored_variants else None
+        record.variants_json = None
 
         if old_key != new_key:
             try:
                 image_service.storage.delete(old_key)
             except Exception:
                 pass
-        new_variant_key_set = {str(v["object_key"]) for v in new_stored_variants}
         for old_vkey in old_variant_keys:
-            if old_vkey not in new_variant_key_set:
-                try:
-                    image_service.storage.delete(old_vkey)
-                except Exception:
-                    pass
+            try:
+                image_service.storage.delete(old_vkey)
+            except Exception:
+                pass
         updated_count += 1
 
     db.commit()

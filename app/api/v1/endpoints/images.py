@@ -1,3 +1,5 @@
+from collections import OrderedDict
+from threading import Lock
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
@@ -11,11 +13,46 @@ from app.config.settings import get_settings
 from app.models.image import ImageRecord
 from app.models.organization import OrganizationRecord
 from app.schemas.image import ImageResponse
-from app.services.image_service import ImageService, parse_stored_variants
+from app.services.image_processor import ON_DEMAND_VARIANT_WIDTHS, generate_variant_bytes
+from app.services.image_service import ImageService
 from app.utils.file_validation import validate_upload
 
 router = APIRouter(prefix="/images", tags=["images"])
 _service = ImageService(get_settings())
+
+_VARIANT_CACHE_MAX_BYTES = 64 * 1024 * 1024
+_VARIANT_CACHE_MAX_ENTRIES = 256
+_variant_cache: OrderedDict[tuple[str, str, str], tuple[bytes, str]] = OrderedDict()
+_variant_cache_bytes = 0
+_variant_cache_lock = Lock()
+
+
+def _get_cached_variant(key: tuple[str, str, str]) -> tuple[bytes, str] | None:
+    with _variant_cache_lock:
+        entry = _variant_cache.get(key)
+        if entry is None:
+            return None
+        _variant_cache.move_to_end(key)
+        return entry
+
+
+def _set_cached_variant(key: tuple[str, str, str], data: bytes, content_type: str) -> None:
+    global _variant_cache_bytes
+    size = len(data)
+    if size > _VARIANT_CACHE_MAX_BYTES:
+        return
+    with _variant_cache_lock:
+        if key in _variant_cache:
+            old_data, _ = _variant_cache.pop(key)
+            _variant_cache_bytes -= len(old_data)
+        while _variant_cache and (
+            len(_variant_cache) >= _VARIANT_CACHE_MAX_ENTRIES
+            or _variant_cache_bytes + size > _VARIANT_CACHE_MAX_BYTES
+        ):
+            _, (evicted_data, _) = _variant_cache.popitem(last=False)
+            _variant_cache_bytes -= len(evicted_data)
+        _variant_cache[key] = (data, content_type)
+        _variant_cache_bytes += size
 
 
 @router.post("", response_model=ImageResponse, status_code=status.HTTP_201_CREATED)
@@ -119,32 +156,54 @@ def deliver_image(
     if record is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found")
 
-    target_key = record.object_key
-    target_content_type = record.content_type
-    target_size = record.size_bytes
-    variant_tag = "original"
+    requested_variant = variant if variant in ON_DEMAND_VARIANT_WIDTHS else None
+    organization = db.get(OrganizationRecord, record.organization_id)
+    if organization is not None and not bool(getattr(organization, "generate_variants", True)):
+        requested_variant = None
 
-    if variant:
-        matched = next(
-            (
-                item
-                for item in parse_stored_variants(record.variants_json)
-                if isinstance(item, dict) and item.get("name") == variant
-            ),
-            None,
-        )
-        if matched is not None and matched.get("object_key"):
-            target_key = str(matched["object_key"])
-            target_content_type = str(matched.get("content_type") or record.content_type)
-            target_size = int(matched.get("size_bytes") or record.size_bytes)
-            variant_tag = variant
-
-    etag = f'"{record.id}-{variant_tag}-{target_size}"'
     cache_control = (
         "public, max-age=31536000, immutable"
         if v
         else "public, max-age=3600, s-maxage=86400, stale-while-revalidate=86400"
     )
+
+    if requested_variant is not None:
+        cache_key = (str(record.id), record.object_key, requested_variant)
+        cached = _get_cached_variant(cache_key)
+        if cached is None:
+            try:
+                origin_bytes = _service.storage.read(record.object_key)
+            except Exception as exc:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image file not found") from exc
+
+            quality = int(getattr(organization, "compression_quality", 82) or 82) if organization else 82
+            lossless = bool(getattr(organization, "lossless", False)) if organization else False
+            processed_variant = generate_variant_bytes(
+                origin_bytes,
+                requested_variant,
+                fallback_content_type=record.content_type,
+                quality=quality,
+                lossless=lossless,
+            )
+            if processed_variant is not None:
+                cached = (processed_variant.data, processed_variant.content_type)
+                _set_cached_variant(cache_key, processed_variant.data, processed_variant.content_type)
+
+        if cached is not None:
+            var_bytes, var_content_type = cached
+            var_etag = f'"{record.id}-{requested_variant}-{len(var_bytes)}"'
+            var_headers = {
+                "Cache-Control": cache_control,
+                "CDN-Cache-Control": cache_control,
+                "Cloudflare-CDN-Cache-Control": cache_control,
+                "ETag": var_etag,
+                "Vary": "Origin, Accept",
+            }
+            if request.headers.get("if-none-match") == var_etag:
+                return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=var_headers)
+            return Response(content=var_bytes, media_type=var_content_type, headers=var_headers)
+
+    etag = f'"{record.id}-original-{record.size_bytes}"'
     headers = {
         "Cache-Control": cache_control,
         "CDN-Cache-Control": cache_control,
@@ -156,14 +215,14 @@ def deliver_image(
         return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
     if get_settings().r2_configured:
         return RedirectResponse(
-            _service.storage.delivery_url(target_key, record.id),
+            _service.storage.delivery_url(record.object_key, record.id),
             status_code=status.HTTP_302_FOUND,
             headers=headers,
         )
-    path = _service.storage.file_path(target_key)
+    path = _service.storage.file_path(record.object_key)
     if not path.is_file():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image file not found")
-    return FileResponse(path, media_type=target_content_type, headers=headers)
+    return FileResponse(path, media_type=record.content_type, headers=headers)
 
 
 @router.post("/bulk/delete")
