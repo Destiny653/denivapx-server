@@ -4,8 +4,10 @@ import re
 from secrets import token_urlsafe
 from uuid import UUID, uuid4
 
+from io import BytesIO
+from pathlib import Path
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -33,10 +35,24 @@ class CreateApiKeyRequest(BaseModel):
 
 
 class UpdateWorkspaceSettingsRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
     organization_id: str | None = None
     filename_strategy: str = Field(pattern="^(title|id)$")
     max_upload_bytes: int = Field(ge=1_048_576, le=52_428_800)
     storage_limit_bytes: int = Field(ge=1_073_741_824, le=53_687_091_200)
+
+
+class ReoptimizeImagesRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    organization_id: str | None = None
+    auto_convert_format: str = Field(default="webp", pattern="^(original|webp|avif|jpeg|png)$")
+    compression_quality: int = Field(default=82, ge=1, le=100)
+    lossless: bool = False
+    max_width: int = Field(default=4000, ge=64, le=8192)
+    max_height: int = Field(default=4000, ge=64, le=8192)
+    strip_exif: bool = True
 
 
 def _slug(name: str) -> str:
@@ -477,6 +493,108 @@ async def dashboard_upload_images(
         for uploaded_file, content in contents
     ]
     return [image.model_dump(mode="json") for image in images]
+
+
+@router.post("/images/reoptimize")
+async def dashboard_reoptimize_images(
+    request: Request,
+    payload: ReoptimizeImagesRequest | None = None,
+    organization_id: str | None = None,
+    db: Session = Depends(get_db),
+) -> dict[str, int]:
+    user = await authenticated_user(request)
+    target_org_id = (payload.organization_id if payload and payload.organization_id else organization_id)
+    organization, _ = _get_workspace(db, user, target_org_id)
+    if organization is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Select an organization first")
+    request.state.organization_id = organization.id
+
+    target_format = payload.auto_convert_format if payload else "webp"
+    quality = payload.compression_quality if payload else 82
+    lossless = payload.lossless if payload else False
+    max_w = payload.max_width if payload else 4000
+    max_h = payload.max_height if payload else 4000
+
+    image_service = ImageService(get_settings())
+    records = list(
+        db.scalars(
+            select(ImageRecord).where(ImageRecord.organization_id == organization.id)
+        )
+    )
+
+    try:
+        from PIL import Image as PilImage, ImageOps
+    except ImportError:
+        PilImage = None
+        ImageOps = None
+
+    ext_map = {
+        "webp": (".webp", "image/webp", "WEBP"),
+        "avif": (".avif", "image/avif", "AVIF"),
+        "jpeg": (".jpg", "image/jpeg", "JPEG"),
+        "png": (".png", "image/png", "PNG"),
+    }
+
+    updated_count = 0
+    for record in records:
+        try:
+            raw_bytes = image_service.storage.read(record.object_key)
+        except Exception:
+            continue
+
+        new_bytes = raw_bytes
+        new_ext = Path(record.filename).suffix.lower() or ".bin"
+        new_content_type = record.content_type
+
+        if PilImage is not None and ImageOps is not None:
+            try:
+                with PilImage.open(BytesIO(raw_bytes)) as img:
+                    img = ImageOps.exif_transpose(img)
+                    if img.width > max_w or img.height > max_h:
+                        img.thumbnail((max_w, max_h))
+                    fmt_key = target_format
+                    if fmt_key == "original":
+                        detected = (img.format or "").lower()
+                        fmt_key = "jpeg" if detected in ("jpg", "jpeg") else detected
+                    if fmt_key in ext_map:
+                        new_ext, new_content_type, pil_fmt = ext_map[fmt_key]
+                        out = BytesIO()
+                        save_img = img
+                        if pil_fmt == "JPEG" and save_img.mode in ("RGBA", "LA", "P"):
+                            save_img = save_img.convert("RGB")
+                        save_kwargs: dict[str, object] = {}
+                        if pil_fmt in ("WEBP", "JPEG", "AVIF"):
+                            save_kwargs["quality"] = quality
+                        if pil_fmt == "WEBP":
+                            save_kwargs["lossless"] = lossless
+                        save_img.save(out, format=pil_fmt, **save_kwargs)
+                        new_bytes = out.getvalue()
+            except Exception:
+                # Keep original bytes if format codec is unavailable
+                pass
+
+        old_key = record.object_key
+        new_filename = f"{Path(record.filename).stem}{new_ext}"
+        new_key = image_service.storage.save(
+            organization.id,
+            record.id,
+            new_filename,
+            new_bytes,
+            new_content_type,
+        )
+        record.object_key = new_key
+        record.filename = new_filename
+        record.content_type = new_content_type
+        record.size_bytes = len(new_bytes)
+        if old_key != new_key:
+            try:
+                image_service.storage.delete(old_key)
+            except Exception:
+                pass
+        updated_count += 1
+
+    db.commit()
+    return {"updated_count": updated_count}
 
 
 @router.delete("/images/{image_id}", status_code=status.HTTP_204_NO_CONTENT)

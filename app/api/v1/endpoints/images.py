@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.responses import FileResponse, RedirectResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -90,17 +90,38 @@ def list_images(
 @router.get("/{image_id}/file")
 def deliver_image(
     image_id: UUID,
+    request: Request,
+    v: str | None = Query(default=None),
     db: Session = Depends(get_db),
 ):
     record = _service.get(db, image_id)
     if record is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found")
+    etag = f'"{record.id}-{record.size_bytes}"'
+    cache_control = (
+        "public, max-age=31536000, immutable"
+        if v
+        else "public, max-age=3600, s-maxage=86400, stale-while-revalidate=86400"
+    )
+    headers = {
+        "Cache-Control": cache_control,
+        "CDN-Cache-Control": cache_control,
+        "Cloudflare-CDN-Cache-Control": cache_control,
+        "ETag": etag,
+        "Vary": "Origin, Accept",
+    }
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
     if get_settings().r2_configured:
-        return RedirectResponse(_service.storage.delivery_url(record.object_key, record.id))
+        return RedirectResponse(
+            _service.storage.delivery_url(record.object_key, record.id),
+            status_code=status.HTTP_302_FOUND,
+            headers=headers,
+        )
     path = _service.storage.file_path(record.object_key)
     if not path.is_file():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image file not found")
-    return FileResponse(path, media_type=record.content_type)
+    return FileResponse(path, media_type=record.content_type, headers=headers)
 
 
 @router.delete("/{image_id}", status_code=status.HTTP_204_NO_CONTENT)
