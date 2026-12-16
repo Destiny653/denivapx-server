@@ -222,6 +222,100 @@ def bulk_delete_images(
     }
 
 
+@router.get("/{image_id}", response_model=ImageResponse)
+def get_image(
+    image_id: UUID,
+    principal: ApiKeyPrincipal = Depends(require_api_key),
+    db: Session = Depends(get_db),
+) -> ImageResponse:
+    record = _service.get(db, image_id, principal.organization_id)
+    if record is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found")
+    return _service._to_response(record)
+
+
+@router.patch("/{image_id}", response_model=ImageResponse)
+async def update_image(
+    image_id: UUID,
+    request: Request,
+    principal: ApiKeyPrincipal = Depends(require_api_key),
+    db: Session = Depends(get_db),
+) -> ImageResponse:
+    organization = db.get(OrganizationRecord, principal.organization_id)
+    content_type_header = (request.headers.get("content-type") or "").lower()
+
+    title: str | None = None
+    title_set = False
+    description: str | None = None
+    description_set = False
+    filename: str | None = None
+    file_bytes: bytes | None = None
+    file_content_type: str | None = None
+
+    if "multipart/form-data" in content_type_header:
+        form = await request.form()
+        file_field = form.get("file")
+        if isinstance(file_field, UploadFile):
+            settings = get_settings()
+            if organization:
+                settings = settings.model_copy(update={"max_upload_bytes": organization.max_upload_bytes})
+            file_bytes = await validate_upload(file_field, settings)
+            filename = file_field.filename or None
+            file_content_type = file_field.content_type or "application/octet-stream"
+        if "title" in form:
+            title_set = True
+            raw_title = form.get("title")
+            title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None
+        if "description" in form:
+            description_set = True
+            raw_desc = form.get("description")
+            description = raw_desc.strip() if isinstance(raw_desc, str) and raw_desc.strip() else None
+        if "filename" in form and isinstance(form.get("filename"), str):
+            raw_name = str(form.get("filename")).strip()
+            if raw_name:
+                filename = raw_name
+    else:
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON payload") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON payload")
+        if "title" in body:
+            title_set = True
+            raw_title = body["title"]
+            title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None
+        if "description" in body:
+            description_set = True
+            raw_desc = body["description"]
+            description = raw_desc.strip() if isinstance(raw_desc, str) and raw_desc.strip() else None
+        if "filename" in body and isinstance(body["filename"], str) and body["filename"].strip():
+            filename = body["filename"].strip()
+
+    if file_bytes is None and not title_set and not description_set and filename is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Provide at least one field to update (file, title, description, or filename)",
+        )
+
+    updated = _service.update(
+        db,
+        image_id,
+        principal.organization_id,
+        title=title,
+        title_set=title_set,
+        description=description,
+        description_set=description_set,
+        filename=filename,
+        content=file_bytes,
+        content_type=file_content_type,
+        organization=organization,
+    )
+    if updated is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found")
+    return updated
+
+
 @router.delete("/{image_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_image(
     image_id: UUID,
