@@ -11,7 +11,7 @@ from app.config.settings import get_settings
 from app.models.image import ImageRecord
 from app.models.organization import OrganizationRecord
 from app.schemas.image import ImageResponse
-from app.services.image_service import ImageService
+from app.services.image_service import ImageService, parse_stored_variants
 from app.utils.file_validation import validate_upload
 
 router = APIRouter(prefix="/images", tags=["images"])
@@ -40,7 +40,16 @@ async def upload_image(
     content = await validate_upload(file, settings)
     if organization and used_bytes + len(content) > organization.storage_limit_bytes:
         raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="Organization storage limit exceeded")
-    return _service.upload(db, principal.organization_id, file.filename or "upload", file.content_type or "application/octet-stream", content, title, description)
+    return _service.upload(
+        db,
+        principal.organization_id,
+        file.filename or "upload",
+        file.content_type or "application/octet-stream",
+        content,
+        title,
+        description,
+        organization=organization,
+    )
 
 
 @router.post("/bulk", response_model=list[ImageResponse], status_code=status.HTTP_201_CREATED)
@@ -73,7 +82,18 @@ async def upload_images(
             raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="Organization storage limit exceeded")
     uploaded: list[ImageResponse] = []
     for file, content in contents:
-        uploaded.append(_service.upload(db, principal.organization_id, file.filename or "upload", file.content_type or "application/octet-stream", content, title, description))
+        uploaded.append(
+            _service.upload(
+                db,
+                principal.organization_id,
+                file.filename or "upload",
+                file.content_type or "application/octet-stream",
+                content,
+                title,
+                description,
+                organization=organization,
+            )
+        )
     return uploaded
 
 
@@ -92,12 +112,34 @@ def deliver_image(
     image_id: UUID,
     request: Request,
     v: str | None = Query(default=None),
+    variant: str | None = Query(default=None),
     db: Session = Depends(get_db),
 ):
     record = _service.get(db, image_id)
     if record is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found")
-    etag = f'"{record.id}-{record.size_bytes}"'
+
+    target_key = record.object_key
+    target_content_type = record.content_type
+    target_size = record.size_bytes
+    variant_tag = "original"
+
+    if variant:
+        matched = next(
+            (
+                item
+                for item in parse_stored_variants(record.variants_json)
+                if isinstance(item, dict) and item.get("name") == variant
+            ),
+            None,
+        )
+        if matched is not None and matched.get("object_key"):
+            target_key = str(matched["object_key"])
+            target_content_type = str(matched.get("content_type") or record.content_type)
+            target_size = int(matched.get("size_bytes") or record.size_bytes)
+            variant_tag = variant
+
+    etag = f'"{record.id}-{variant_tag}-{target_size}"'
     cache_control = (
         "public, max-age=31536000, immutable"
         if v
@@ -114,14 +156,14 @@ def deliver_image(
         return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
     if get_settings().r2_configured:
         return RedirectResponse(
-            _service.storage.delivery_url(record.object_key, record.id),
+            _service.storage.delivery_url(target_key, record.id),
             status_code=status.HTTP_302_FOUND,
             headers=headers,
         )
-    path = _service.storage.file_path(record.object_key)
+    path = _service.storage.file_path(target_key)
     if not path.is_file():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image file not found")
-    return FileResponse(path, media_type=record.content_type, headers=headers)
+    return FileResponse(path, media_type=target_content_type, headers=headers)
 
 
 @router.delete("/{image_id}", status_code=status.HTTP_204_NO_CONTENT)

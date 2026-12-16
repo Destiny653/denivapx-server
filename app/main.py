@@ -10,7 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.v1.router import router as v1_router
-from app.config.database import Base, engine
+from app.config.database import Base, engine, ensure_schema_columns
 from app.config.settings import get_settings
 from app.models.request_event import RequestEventRecord
 
@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     Base.metadata.create_all(bind=engine)
+    ensure_schema_columns(engine)
     yield
 
 

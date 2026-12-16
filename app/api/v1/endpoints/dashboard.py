@@ -4,7 +4,7 @@ import re
 from secrets import token_urlsafe
 from uuid import UUID, uuid4
 
-from io import BytesIO
+import json
 from pathlib import Path
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from pydantic import BaseModel, ConfigDict, Field
@@ -19,7 +19,9 @@ from app.models.api_key import ApiKeyRecord
 from app.models.image import ImageRecord
 from app.models.organization import OrganizationRecord
 from app.models.request_event import RequestEventRecord
-from app.services.image_service import ImageService
+from app.services.image_processor import OptimizationOptions, process_image_bytes
+from app.services.image_service import ImageService, parse_stored_variants
+from app.services.storage_service import detect_cdn_cache_mode
 from app.utils.file_validation import validate_upload
 
 router = APIRouter(prefix="/dashboard", tags=["dashboard"])
@@ -38,21 +40,57 @@ class UpdateWorkspaceSettingsRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     organization_id: str | None = None
-    filename_strategy: str = Field(pattern="^(title|id)$")
-    max_upload_bytes: int = Field(ge=1_048_576, le=52_428_800)
-    storage_limit_bytes: int = Field(ge=1_073_741_824, le=53_687_091_200)
+    filename_strategy: str | None = Field(default=None, pattern="^(title|id)$")
+    max_upload_bytes: int | None = Field(default=None, ge=1_048_576, le=52_428_800)
+    storage_limit_bytes: int | None = Field(default=None, ge=1_073_741_824, le=53_687_091_200)
+    auto_convert_format: str | None = Field(default=None, pattern="^(original|webp|avif|jpeg|png)$")
+    compression_quality: int | None = Field(default=None, ge=1, le=100)
+    lossless: bool | None = None
+    max_width: int | None = Field(default=None, ge=64, le=8192)
+    max_height: int | None = Field(default=None, ge=64, le=8192)
+    strip_exif: bool | None = None
+    generate_variants: bool | None = None
+    custom_domain: str | None = Field(default=None, max_length=512)
+    require_signed_urls: bool | None = None
+    url_ttl_seconds: int | None = Field(default=None, ge=60, le=604_800)
+    cache_control_ttl_seconds: int | None = Field(default=None, ge=0, le=31_536_000)
 
 
 class ReoptimizeImagesRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     organization_id: str | None = None
-    auto_convert_format: str = Field(default="webp", pattern="^(original|webp|avif|jpeg|png)$")
-    compression_quality: int = Field(default=82, ge=1, le=100)
-    lossless: bool = False
-    max_width: int = Field(default=4000, ge=64, le=8192)
-    max_height: int = Field(default=4000, ge=64, le=8192)
-    strip_exif: bool = True
+    auto_convert_format: str | None = Field(default=None, pattern="^(original|webp|avif|jpeg|png)$")
+    compression_quality: int | None = Field(default=None, ge=1, le=100)
+    lossless: bool | None = None
+    max_width: int | None = Field(default=None, ge=64, le=8192)
+    max_height: int | None = Field(default=None, ge=64, le=8192)
+    strip_exif: bool | None = None
+    generate_variants: bool | None = None
+
+
+def _serialize_settings(organization: OrganizationRecord) -> dict[str, object]:
+    app_settings = get_settings()
+    custom_domain = getattr(organization, "custom_domain", None)
+    return {
+        "filename_strategy": organization.filename_strategy,
+        "max_upload_bytes": organization.max_upload_bytes,
+        "storage_limit_bytes": organization.storage_limit_bytes,
+        "auto_convert_format": getattr(organization, "auto_convert_format", "webp") or "webp",
+        "compression_quality": int(getattr(organization, "compression_quality", 82) or 82),
+        "lossless": bool(getattr(organization, "lossless", False)),
+        "max_width": int(getattr(organization, "max_width", 4000) or 4000),
+        "max_height": int(getattr(organization, "max_height", 4000) or 4000),
+        "strip_exif": bool(getattr(organization, "strip_exif", True)),
+        "generate_variants": bool(getattr(organization, "generate_variants", True)),
+        "custom_domain": custom_domain,
+        "cdn_cache_mode": detect_cdn_cache_mode(custom_domain or app_settings.r2_public_base_url),
+        "require_signed_urls": bool(getattr(organization, "require_signed_urls", False)),
+        "url_ttl_seconds": int(getattr(organization, "url_ttl_seconds", 3600) or 3600),
+        "cache_control_ttl_seconds": int(getattr(organization, "cache_control_ttl_seconds", 31_536_000) if getattr(organization, "cache_control_ttl_seconds", None) is not None else 31_536_000),
+        "provider": "Cloudflare R2" if app_settings.r2_configured else "Local filesystem",
+        "allowed_extensions": sorted(app_settings.allowed_extension_set),
+    }
 
 
 def _slug(name: str) -> str:
@@ -259,13 +297,7 @@ async def dashboard_data(
                 .order_by(ApiKeyRecord.created_at.desc())
             )
         )
-        settings_payload = {
-            "filename_strategy": selected.filename_strategy,
-            "max_upload_bytes": selected.max_upload_bytes,
-            "storage_limit_bytes": selected.storage_limit_bytes,
-            "provider": "Cloudflare R2" if get_settings().r2_configured else "Local filesystem",
-            "allowed_extensions": sorted(get_settings().allowed_extension_set),
-        }
+        settings_payload = _serialize_settings(selected)
 
     summaries = _organization_summaries(db, organizations)
     key_count = sum(key.revoked_at is None for key in keys)
@@ -433,19 +465,40 @@ async def update_workspace_settings(
             ImageRecord.organization_id == organization.id
         )
     ) or 0
-    if payload.storage_limit_bytes < used_bytes:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Storage limit cannot be lower than current usage")
-    organization.filename_strategy = payload.filename_strategy
-    organization.max_upload_bytes = payload.max_upload_bytes
-    organization.storage_limit_bytes = payload.storage_limit_bytes
+    if payload.storage_limit_bytes is not None:
+        if payload.storage_limit_bytes < used_bytes:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Storage limit cannot be lower than current usage")
+        organization.storage_limit_bytes = payload.storage_limit_bytes
+    if payload.filename_strategy is not None:
+        organization.filename_strategy = payload.filename_strategy
+    if payload.max_upload_bytes is not None:
+        organization.max_upload_bytes = payload.max_upload_bytes
+    if payload.auto_convert_format is not None:
+        organization.auto_convert_format = payload.auto_convert_format
+    if payload.compression_quality is not None:
+        organization.compression_quality = payload.compression_quality
+    if payload.lossless is not None:
+        organization.lossless = payload.lossless
+    if payload.max_width is not None:
+        organization.max_width = payload.max_width
+    if payload.max_height is not None:
+        organization.max_height = payload.max_height
+    if payload.strip_exif is not None:
+        organization.strip_exif = payload.strip_exif
+    if payload.generate_variants is not None:
+        organization.generate_variants = payload.generate_variants
+    if "custom_domain" in payload.model_fields_set:
+        cleaned_domain = payload.custom_domain.strip().rstrip("/") if payload.custom_domain else None
+        organization.custom_domain = cleaned_domain or None
+    if payload.require_signed_urls is not None:
+        organization.require_signed_urls = payload.require_signed_urls
+    if payload.url_ttl_seconds is not None:
+        organization.url_ttl_seconds = payload.url_ttl_seconds
+    if payload.cache_control_ttl_seconds is not None:
+        organization.cache_control_ttl_seconds = payload.cache_control_ttl_seconds
     db.commit()
-    return {
-        "filename_strategy": organization.filename_strategy,
-        "max_upload_bytes": organization.max_upload_bytes,
-        "storage_limit_bytes": organization.storage_limit_bytes,
-        "provider": "Cloudflare R2" if get_settings().r2_configured else "Local filesystem",
-        "allowed_extensions": sorted(get_settings().allowed_extension_set),
-    }
+    db.refresh(organization)
+    return _serialize_settings(organization)
 
 
 @router.post("/images", status_code=status.HTTP_201_CREATED)
@@ -489,6 +542,7 @@ async def dashboard_upload_images(
             content,
             title,
             description,
+            organization=organization,
         )
         for uploaded_file, content in contents
     ]
@@ -509,11 +563,15 @@ async def dashboard_reoptimize_images(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Select an organization first")
     request.state.organization_id = organization.id
 
-    target_format = payload.auto_convert_format if payload else "webp"
-    quality = payload.compression_quality if payload else 82
-    lossless = payload.lossless if payload else False
-    max_w = payload.max_width if payload else 4000
-    max_h = payload.max_height if payload else 4000
+    options = OptimizationOptions(
+        auto_convert_format=(payload.auto_convert_format if payload and payload.auto_convert_format is not None else getattr(organization, "auto_convert_format", "webp")),
+        compression_quality=(payload.compression_quality if payload and payload.compression_quality is not None else int(getattr(organization, "compression_quality", 82))),
+        lossless=(payload.lossless if payload and payload.lossless is not None else bool(getattr(organization, "lossless", False))),
+        max_width=(payload.max_width if payload and payload.max_width is not None else int(getattr(organization, "max_width", 4000))),
+        max_height=(payload.max_height if payload and payload.max_height is not None else int(getattr(organization, "max_height", 4000))),
+        strip_exif=(payload.strip_exif if payload and payload.strip_exif is not None else bool(getattr(organization, "strip_exif", True))),
+        generate_variants=(payload.generate_variants if payload and payload.generate_variants is not None else bool(getattr(organization, "generate_variants", True))),
+    )
 
     image_service = ImageService(get_settings())
     records = list(
@@ -522,19 +580,6 @@ async def dashboard_reoptimize_images(
         )
     )
 
-    try:
-        from PIL import Image as PilImage, ImageOps
-    except ImportError:
-        PilImage = None
-        ImageOps = None
-
-    ext_map = {
-        "webp": (".webp", "image/webp", "WEBP"),
-        "avif": (".avif", "image/avif", "AVIF"),
-        "jpeg": (".jpg", "image/jpeg", "JPEG"),
-        "png": (".png", "image/png", "PNG"),
-    }
-
     updated_count = 0
     for record in records:
         try:
@@ -542,55 +587,66 @@ async def dashboard_reoptimize_images(
         except Exception:
             continue
 
-        new_bytes = raw_bytes
-        new_ext = Path(record.filename).suffix.lower() or ".bin"
-        new_content_type = record.content_type
-
-        if PilImage is not None and ImageOps is not None:
-            try:
-                with PilImage.open(BytesIO(raw_bytes)) as img:
-                    img = ImageOps.exif_transpose(img)
-                    if img.width > max_w or img.height > max_h:
-                        img.thumbnail((max_w, max_h))
-                    fmt_key = target_format
-                    if fmt_key == "original":
-                        detected = (img.format or "").lower()
-                        fmt_key = "jpeg" if detected in ("jpg", "jpeg") else detected
-                    if fmt_key in ext_map:
-                        new_ext, new_content_type, pil_fmt = ext_map[fmt_key]
-                        out = BytesIO()
-                        save_img = img
-                        if pil_fmt == "JPEG" and save_img.mode in ("RGBA", "LA", "P"):
-                            save_img = save_img.convert("RGB")
-                        save_kwargs: dict[str, object] = {}
-                        if pil_fmt in ("WEBP", "JPEG", "AVIF"):
-                            save_kwargs["quality"] = quality
-                        if pil_fmt == "WEBP":
-                            save_kwargs["lossless"] = lossless
-                        save_img.save(out, format=pil_fmt, **save_kwargs)
-                        new_bytes = out.getvalue()
-            except Exception:
-                # Keep original bytes if format codec is unavailable
-                pass
+        processed = process_image_bytes(raw_bytes, record.filename, record.content_type, options)
 
         old_key = record.object_key
-        new_filename = f"{Path(record.filename).stem}{new_ext}"
+        old_variant_keys = [
+            str(item["object_key"])
+            for item in parse_stored_variants(record.variants_json)
+            if isinstance(item, dict) and item.get("object_key")
+        ]
+
         new_key = image_service.storage.save(
             organization.id,
             record.id,
-            new_filename,
-            new_bytes,
-            new_content_type,
+            processed.filename,
+            processed.data,
+            processed.content_type,
         )
+
+        new_stored_variants: list[dict[str, object]] = []
+        for variant in processed.variants:
+            variant_key = image_service.storage.save(
+                organization.id,
+                f"{record.id}-{variant.name}",
+                f"{variant.name}{variant.ext}",
+                variant.data,
+                variant.content_type,
+            )
+            new_stored_variants.append(
+                {
+                    "name": variant.name,
+                    "object_key": variant_key,
+                    "width": variant.width,
+                    "height": variant.height,
+                    "size_bytes": variant.size_bytes,
+                    "content_type": variant.content_type,
+                }
+            )
+
         record.object_key = new_key
-        record.filename = new_filename
-        record.content_type = new_content_type
-        record.size_bytes = len(new_bytes)
+        record.filename = processed.filename
+        record.content_type = processed.content_type
+        record.size_bytes = processed.optimized_size_bytes
+        if record.original_size_bytes is None:
+            record.original_size_bytes = processed.original_size_bytes
+        record.width = processed.width or record.width
+        record.height = processed.height or record.height
+        record.exif_stripped = processed.exif_stripped
+        record.variants_json = json.dumps(new_stored_variants) if new_stored_variants else None
+
         if old_key != new_key:
             try:
                 image_service.storage.delete(old_key)
             except Exception:
                 pass
+        new_variant_key_set = {str(v["object_key"]) for v in new_stored_variants}
+        for old_vkey in old_variant_keys:
+            if old_vkey not in new_variant_key_set:
+                try:
+                    image_service.storage.delete(old_vkey)
+                except Exception:
+                    pass
         updated_count += 1
 
     db.commit()

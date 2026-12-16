@@ -36,7 +36,7 @@ class LocalStorageService:
     def save(
         self,
         organization_id: str,
-        image_id: UUID,
+        image_id: UUID | str,
         filename: str,
         content: bytes,
         content_type: str | None = None,
@@ -94,7 +94,7 @@ class CloudflareR2StorageService:
     def save(
         self,
         organization_id: str,
-        image_id: UUID,
+        image_id: UUID | str,
         filename: str,
         content: bytes,
         content_type: str | None = None,

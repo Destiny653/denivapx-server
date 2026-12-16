@@ -73,6 +73,16 @@ async def sign_in(payload: SignInRequest, request: Request) -> Response:
 @router.post("/sign-out")
 async def sign_out(request: Request) -> Response:
     upstream = await _service().request("sign-out", method="POST", request=request)
+    if upstream.is_success:
+        response = JSONResponse(
+            content={
+                "ok": True,
+                "message": "You have been signed out of Denivapx. Your workspace session has been closed securely.",
+            },
+            status_code=upstream.status_code,
+        )
+        _forward_cookies(upstream, response)
+        return response
     return _auth_response(upstream)
 
 
